@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>POS da tavolo</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--ink:#07142b;--key:#e8edf5;--blue:#1348d4;--ok:#087a3e;--ko:#b8141f;--warn:#8a5200}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#050b17;--ink:#fff;--key:#18243b;--blue:#2f66f0}}
+*{box-sizing:border-box;margin:0;font-family:system-ui,sans-serif;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;background:var(--bg);color:var(--ink)}
+body{display:flex;flex-direction:column;max-width:480px;margin:auto;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px}
+nav{display:flex;border-top:2px solid var(--key)}
+button,input{font-size:1rem;border:0;border-radius:12px;padding:13px;background:var(--key);color:var(--ink);min-width:0}
+button{font-weight:700;cursor:pointer;touch-action:manipulation}
+button:active{transform:scale(.96)}
+nav button{flex:1;border-radius:0;background:none}
+.on,.go{background:var(--blue);color:#fff}
+nav .on{background:var(--blue)}
+.row{display:flex;gap:8px;align-items:center}.row>*{flex:1}
+.ops button{font-size:.78rem;padding:12px 4px}
+.amount{font-size:clamp(3rem,17vw,4.8rem);font-weight:800;text-align:right;font-variant-numeric:tabular-nums}
+.pad{flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:8px;min-height:240px}
+.pad button{font-size:1.8rem}
+.go{padding:18px;font-size:1.15rem}
+.card{border-left:10px solid;background:var(--key);border-radius:12px;padding:12px;display:grid;gap:8px}
+.card button{background:var(--bg)}
+small{opacity:.75}
+.note{border:2px solid #e69a00;border-radius:12px;padding:10px;font-size:.9rem}
+#ov{position:fixed;inset:0;background:var(--bg);display:none;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:14px;padding:24px;overflow:auto}
+#ov.ok{background:var(--ok);color:#fff}#ov.ko{background:var(--ko);color:#fff}
+#ov h1{font-size:1.8rem}.big{font-size:3rem;font-weight:800}
+.wave{width:150px;height:150px;fill:none;stroke:var(--blue);stroke-width:7;stroke-linecap:round}
+.wave path{animation:p 1.2s infinite}.wave path:nth-child(2){animation-delay:.2s}.wave path:nth-child(3){animation-delay:.4s}
+@keyframes p{0%,100%{opacity:.15}50%{opacity:1}}
+.tick{width:140px;fill:none;stroke:#fff;stroke-width:8;stroke-linecap:round;stroke-dasharray:300;animation:d .7s ease-out}
+@keyframes d{from{stroke-dashoffset:300}}
+.msg{color:var(--warn);background:#ffe3a3;border-radius:10px;padding:10px;font-weight:700}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<nav id="nav"></nav>
+<div id="ov" role="dialog" aria-live="assertive"></div>
+<script>
+const $=s=>document.querySelector(s), KEY='posGioco';
+let S={players:[],log:[]}, saveOk=true;
+try{S=JSON.parse(localStorage.getItem(KEY))||S}catch(e){saveOk=false}
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){saveOk=false}};
+const framed=window.self!==window.top;
+const hasNFC='NDEFReader' in window && isSecureContext && !framed;
+const eur=n=>n.toLocaleString('it-IT',{useGrouping:'always'})+' €';
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let tab=S.players.length?'pos':'players', op='debit', typed='', ctrl=null, session=0, timer;
+
+let ac;
+function tone(f,t=0,d=.08,type='sine',v=.25){
+  try{
+    ac=ac||new (window.AudioContext||window.webkitAudioContext)(); ac.resume();
+    const o=ac.createOscillator(),g=ac.createGain(),s=ac.currentTime+t;
+    o.type=type;o.frequency.value=f;g.gain.setValueAtTime(v,s);g.gain.exponentialRampToValueAtTime(.001,s+d);
+    o.connect(g).connect(ac.destination);o.start(s);o.stop(s+d);
+  }catch(e){}
+}
+const click=()=>tone(900,0,.04,'square',.08);
+const beep=()=>{tone(2000,0,.11);tone(2000,.16,.14)};
+const buzz=()=>{tone(220,0,.25,'sawtooth');tone(160,.28,.45,'sawtooth')};
+const vib=p=>navigator.vibrate&&navigator.vibrate(p);
+
+const CFG='posGiocoMail';
+let M={service:'',template:'',key:''}, mailState='', queue=Promise.resolve();
+try{M=JSON.parse(localStorage.getItem(CFG))||M}catch(e){}
+const text=t=>'GIOCO DA TAVOLO, denaro finto: nessun addebito reale. '+t;
+const smsLink=(p,t)=>p.tel?`<a style="color:inherit" href="sms:${esc(p.tel)}?body=${encodeURIComponent(text(t))}">Invia SMS a ${esc(p.name)}</a>`:'';
+function mail(p,t){
+  if(!p.email||!M.service||!M.template||!M.key)return;
+  queue=queue.then(async()=>{
+    try{
+      const r=await fetch('https://api.emailjs.com/api/v1.0/email/send',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({service_id:M.service,template_id:M.template,user_id:M.key,template_params:{to_email:p.email,subject:'Monopoly POS: movimento di gioco',message:text(t)}})});
+      mailState=r.ok?'Email inviata a '+p.name:'Email a '+p.name+' non inviata (errore '+r.status+')';
+    }catch(e){mailState='Email a '+p.name+' non inviata: controlla la connessione'}
+    if(tab!='pos'&&document.activeElement.tagName!='INPUT')render();
+    await new Promise(r=>setTimeout(r,1100));
+  });
+}
+
+function render(){
+  $('#nav').innerHTML=[['pos','POS'],['players','Giocatori'],['log','Registro']]
+    .map(([k,l])=>`<button class="${tab==k?'on':''}" data-a="tab" data-v="${k}">${l}</button>`).join('');
+  let h=saveOk?'':'<p class="note">Salvataggio non disponibile: i dati si perderanno chiudendo la pagina.</p>';
+  if(!hasNFC) h+=`<p class="note"><b>NFC non attivo, puoi usare la simulazione.</b> ${framed?'Dentro un’anteprima il browser blocca l’NFC: apri il file da un tuo indirizzo HTTPS.':'Serve Chrome su Android con NFC, in HTTPS. iPhone e PC non sono supportati.'}</p>`;
+  if(tab=='pos'){
+    h+=`<div class="row ops">${[['debit','ADDEBITA (Paga)'],['credit','ACCREDITA (Incassa)'],['pass','PASSA DAL VIA (+200 €)']]
+      .map(([k,l])=>`<button class="${op==k?'on':''}" data-a="op" data-v="${k}">${l}</button>`).join('')}</div>
+    <div class="amount">${eur(op=='pass'?200:+typed)}</div>
+    <div class="pad">${['1','2','3','4','5','6','7','8','9','C','0','⌫'].map(k=>`<button data-a="key" data-v="${k}">${k}</button>`).join('')}</div>
+    <button class="go" data-a="pay">AVVIA PAGAMENTO</button>`;
+  }else if(tab=='players'){
+    h+=`<input id="name" placeholder="Nome giocatore" maxlength="20" aria-label="Nome">
+    <div class="row"><input id="bal" type="number" inputmode="numeric" min="0" value="1500" aria-label="Saldo iniziale in euro"><input id="col" type="color" value="${['#e53935','#1e88e5','#43a047','#fdd835','#8e24aa','#fb8c00'][S.players.length%6]}" aria-label="Colore" style="height:50px;padding:4px"></div>
+    <input id="email" type="email" placeholder="Email (facoltativa)" aria-label="Email">
+    <input id="tel" type="tel" placeholder="Telefono (facoltativo)" aria-label="Telefono">
+    <button class="go" data-a="add">Aggiungi giocatore</button>`+
+    S.players.map(p=>`<div class="card" style="border-color:${esc(p.color)}"><div class="row"><b>${esc(p.name)}</b><b style="text-align:right">${eur(p.balance)}</b></div>
+    <small>${p.uid?'Carta: '+esc(p.uid):'Nessuna carta associata'}</small>
+    <div class="row"><button data-a="link" data-v="${p.id}">Associa Carta (Avvicina al retro)</button><button style="flex:0" data-a="del" data-v="${p.id}">Elimina</button></div>${smsLink(p,p.name+', il tuo saldo è '+eur(p.balance))}</div>`).join('')+
+    `<button class="go" data-a="start">Invia i saldi via email</button><p role="status">${esc(mailState)}</p>
+    <b>Email automatiche (account EmailJS)</b>${[['service','Service ID'],['template','Template ID'],['key','Public Key']].map(([k,l])=>`<input id="m_${k}" placeholder="${l}" aria-label="${l}" value="${esc(M[k])}">`).join('')}<button data-a="cfg">Salva impostazioni email</button>`;
+  }else{
+    h+=(S.log.map(l=>`<div class="card" style="border-color:${l.ok?'var(--ok)':'var(--ko)'}"><b>${esc(l.name)}: ${l.delta>0?'+':'−'}${eur(Math.abs(l.delta))}</b><small>${l.time}, ${l.ok?'saldo '+eur(l.balance):'negata, fondi insufficienti'}</small></div>`).join('')||'<p>Ancora nessuna transazione. Avviane una dal POS.</p>')+
+    '<button data-a="reset">Nuova partita (cancella tutto)</button>';
+  }
+  $('#app').innerHTML=h;
+}
+
+function show(html,cls=''){const o=$('#ov');o.className=cls;o.innerHTML=html;o.style.display='flex'}
+function close(){session++;ctrl&&ctrl.abort();ctrl=null;clearTimeout(timer);$('#ov').style.display='none';render()}
+const warn=t=>{const m=$('#msg');if(m){m.textContent=t;m.className='msg'}};
+
+let onCard=null;
+async function listen(title,cb,simPlayers){
+  close();onCard=cb;const my=session;
+  const sim=simPlayers
+    ?S.players.filter(p=>p.uid).map(p=>`<button data-a="sim" data-v="${esc(p.uid)}">Simula carta di ${esc(p.name)}</button>`).join('')+'<button data-a="sim" data-v="SCONOSCIUTA">Simula carta sconosciuta</button>'
+    :'<button data-a="sim" data-v="new">Simula Lettura Carta</button>';
+  show(`<h1>${title}</h1><svg class="wave" viewBox="0 0 100 100" aria-hidden="true"><path d="M30 35q12 15 0 30"/><path d="M45 25q22 25 0 50"/><path d="M60 15q32 35 0 70"/></svg>
+  <p>Avvicina la carta sul retro del POS...</p><p id="msg" role="alert"></p>
+  <div id="sim" style="display:${hasNFC?'none':'grid'};gap:8px">${sim}</div><button data-a="close">Annulla</button>`);
+  if(!hasNFC)return;
+  try{
+    const reader=new NDEFReader();ctrl=new AbortController();
+    reader.onreading=e=>{
+      if(my!==session)return;
+      if(!e.serialNumber){buzz();return warn('Questa carta non fornisce un codice UID.')}
+      onCard(e.serialNumber);
+    };
+    reader.onreadingerror=()=>{
+      if(my!==session)return;
+      if(!simPlayers){buzz();return warn('Carta rilevata ma senza codice leggibile. Non serve associarla: torna al POS e avvia il pagamento.')}
+      beep();vib(100);ctrl.abort();
+      warn('Carta rilevata! Di chi è?');
+      $('#sim').innerHTML=S.players.map(p=>`<button data-a="sim" data-v="id:${p.id}">${esc(p.name)}</button>`).join('');
+      $('#sim').style.display='grid';
+    };
+    await reader.scan({signal:ctrl.signal});
+  }catch(e){
+    if(my!==session)return;
+    warn('NFC non avviato ('+e.name+'). Controlla che sia acceso e consentito, oppure simula.');
+    $('#sim').style.display='grid';
+  }
+}
+
+function link(id){
+  const p=S.players.find(x=>x.id==id);
+  listen('Carta di '+esc(p.name),uid=>{
+    if(uid=='new')uid='SIM-'+Math.random().toString(16).slice(2,10);
+    const other=S.players.find(x=>x.uid===uid&&x!==p);
+    if(other){buzz();return warn('Carta già associata a '+other.name+'.')}
+    p.uid=uid;save();beep();vib(80);close();
+  },false);
+}
+
+function pay(){
+  const amount=op=='pass'?200:+typed, kind=op;
+  if(!amount){buzz();return}
+  if(!S.players.length){tab='players';render();buzz();return}
+  const delta=kind=='debit'?-amount:amount;
+  listen((kind=='debit'?'Da pagare ':'Da incassare ')+eur(amount),uid=>{
+    const p=S.players.find(x=>x.uid===uid||'id:'+x.id===uid);
+    if(!p){buzz();vib([200,80,200]);return warn('Carta non riconosciuta')}
+    session++;ctrl&&ctrl.abort();
+    beep();vib(100);
+    const ok=p.balance+delta>=0;
+    if(ok)p.balance+=delta;
+    S.log.unshift({name:p.name,delta,ok,balance:p.balance,time:new Date().toLocaleTimeString('it-IT')});
+    save();typed='';
+    const note=p.name+(ok?(delta<0?', hai pagato ':', hai incassato ')+eur(amount)+'. Nuovo saldo: ':', pagamento di '+eur(amount)+' NON riuscito per fondi insufficienti. Saldo: ')+eur(p.balance);
+    mail(p,note);
+    show('<h1>Lettura in corso…</h1>');
+    timer=setTimeout(()=>{
+      ok?(tone(1320,0,.25)):(buzz(),vib([250,100,250]));
+      show(`<svg class="tick" viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="45"/><path d="${ok?'M28 52l15 15 30-33':'M33 33l34 34M67 33L33 67'}"/></svg>
+      <h1>${ok?'TRANSAZIONE APPROVATA':'TRANSAZIONE NEGATA - FONDI INSUFFICIENTI'}</h1>
+      <p class="big">${esc(p.name)}</p><p>${ok?'Nuovo saldo':'Saldo invariato'}</p><p class="big">${eur(p.balance)}</p>
+      ${smsLink(p,note)}<button data-a="close">Continua</button>`,ok?'ok':'ko');
+    },550);
+  },true);
+}
+
+let armed;
+function twice(btn){
+  if(armed===btn)return true;
+  armed=btn;btn.textContent='Tocca ancora per confermare';return false;
+}
+
+document.addEventListener('click',e=>{
+  const b=e.target.closest('[data-a]');if(!b)return;
+  const {a,v}=b.dataset;click();
+  navigator.wakeLock&&navigator.wakeLock.request('screen').catch(()=>{});
+  if(a=='tab'){tab=v;render()}
+  else if(a=='op'){op=v;render()}
+  else if(a=='key'){
+    if(op=='pass')return;
+    typed=v=='C'?'':v=='⌫'?typed.slice(0,-1):(typed+v).replace(/^0+/,'').slice(0,7);render();
+  }
+  else if(a=='pay')pay();
+  else if(a=='close')close();
+  else if(a=='sim')onCard(v);
+  else if(a=='link')link(v);
+  else if(a=='add'){
+    const name=$('#name').value.trim(), bal=Math.max(0,Math.floor(+$('#bal').value||0));
+    if(!name){buzz();$('#name').focus();return}
+    S.players.push({id:String(Date.now()),name,color:$('#col').value,balance:bal,uid:'',email:$('#email').value.trim(),tel:$('#tel').value.replace(/[^+0-9]/g,'')});save();render();
+  }
+  else if(a=='cfg'){
+    for(const k in M)M[k]=$('#m_'+k).value.trim();
+    try{localStorage.setItem(CFG,JSON.stringify(M))}catch(e){}
+    mailState='Impostazioni salvate';render();
+  }
+  else if(a=='start'){
+    const ready=M.service&&M.template&&M.key&&S.players.some(p=>p.email);
+    mailState=ready?'Invio in corso…':'Servono le impostazioni EmailJS e almeno un giocatore con email';
+    S.players.forEach(p=>mail(p,p.name+', il tuo saldo è '+eur(p.balance)));render();
+  }
+  else if(a=='del'&&twice(b)){S.players=S.players.filter(p=>p.id!=v);save();render()}
+  else if(a=='reset'&&twice(b)){S={players:[],log:[]};save();tab='players';render()}
+});
+render();
+</script>
+</body>
+</html>
